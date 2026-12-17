@@ -213,10 +213,11 @@ parallel_merge_ets(_) ->
         (P) when P < Procs ->
             [ddskerl_ets:insert(Target, 2.5) || _ <- lists:seq(1, PerProc)];
         (P) ->
-            Source = ddskerl_ets:insert(ddskerl_ets:insert(New(), P), 1.0e6 + P),
+            %% Above the 2.5 of the inserts, however few schedulers are online
+            Source = ddskerl_ets:insert(ddskerl_ets:insert(New(), 10 + P), 1.0e6 + P),
             [ddskerl_ets:merge(Target, Source) || _ <- lists:seq(1, PerProc)]
     end),
-    Merged = [P + 1.0e6 + P || P <- lists:seq(Procs, 2 * Procs - 1)],
+    Merged = [10 + P + 1.0e6 + P || P <- lists:seq(Procs, 2 * Procs - 1)],
     Expected = 2.5 * Procs * PerProc + PerProc * lists:sum(Merged),
     ?assertEqual(3 * Procs * PerProc, ddskerl_ets:total(Target)),
     ?assertEqual(Expected, float(ddskerl_ets:sum(Target))),
