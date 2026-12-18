@@ -31,7 +31,16 @@ groups() ->
 
 -spec tests_ets_tuples() -> [atom()].
 tests_ets_tuples() ->
-    [merge_ets_tuples, total_ets_tuple, sum_ets_tuple, quantile_ets_tuple, buckets_ets_tuple].
+    [
+        merge_ets_tuples,
+        total_ets_tuple,
+        sum_ets_tuple,
+        quantile_ets_tuple,
+        buckets_ets_tuple,
+        exact_sum_ets,
+        parallel_insert_ets,
+        parallel_merge_ets
+    ].
 
 -spec tests() -> [atom()].
 tests() ->
@@ -132,6 +141,111 @@ total_ets_tuple(_) ->
     #ddskerl_ets{name = Name} = prepare_basic_ets_sketch(?FUNCTION_NAME, RelativeError),
     [Tuple] = ets:lookup(?FUNCTION_NAME, Name),
     ?assertEqual(5, ddskerl_ets:total_tuple(Tuple)).
+
+%% The sum is exact, so the sum of two floats rounds as float addition does,
+%% and the sum of integers or of floats with integer values is an integer
+exact_sum_ets(_) ->
+    Values = [
+        0,
+        1,
+        0.0,
+        -0.0,
+        0.5,
+        1.0,
+        0.1,
+        1.0e300,
+        %% The smallest subnormal, the largest subnormal and the smallest normal
+        5.0e-324,
+        2.225073858507201e-308,
+        2.2250738585072014e-308,
+        %% Rounds up to the next power of two when added to itself plus a bit
+        9007199254740991.0,
+        1.7976931348623157e308
+    ],
+    [exact_sum_ets(A, B) || A <- Values, B <- Values].
+
+exact_sum_ets(A, B) ->
+    Name = make_ref(),
+    Opts = #{ets_table => exact_sum_ets, name => Name, error => 0.01, bound => 100},
+    Sketch = ddskerl_ets:insert(ddskerl_ets:insert(ddskerl_ets:new(Opts), A), B),
+    Sum = ddskerl_ets:sum(Sketch),
+    case A == trunc(A) andalso B == trunc(B) of
+        true -> ?assertEqual(trunc(A) + trunc(B), Sum, #{a => A, b => B});
+        false -> ?assertEqual(A + B, float(Sum), #{a => A, b => B, sum => Sum})
+    end,
+    Max = ddskerl_ets:quantile(Sketch, 1.0),
+    ?assert(max(A, B) == Max, #{a => A, b => B, max => Max}).
+
+%% Inserts from many processes at once must not lose updates
+parallel_insert_ets(_) ->
+    RelativeError = 0.01,
+    Bound = bucket_size(1000000, RelativeError),
+    Name = make_ref(),
+    Opts = #{ets_table => ?FUNCTION_NAME, name => Name, error => RelativeError, bound => Bound},
+    Sketch = ddskerl_ets:new(Opts),
+    Procs = 2 * erlang:system_info(schedulers_online),
+    PerProc = 5000,
+    Values = fun(P) -> [P * PerProc + I || I <- lists:seq(1, PerProc)] end,
+    run_parallel(Procs, fun(P) ->
+        [ddskerl_ets:insert(Sketch, V) || V <- Values(P)],
+        [ddskerl_ets:insert(Sketch, V + 0.5) || V <- Values(P)]
+    end),
+    All = lists:append([Values(P) || P <- lists:seq(0, Procs - 1)]),
+    Expected = 2 * lists:sum(All) + 0.5 * length(All),
+    ?assertEqual(2 * length(All), ddskerl_ets:total(Sketch)),
+    ?assertEqual(Expected, float(ddskerl_ets:sum(Sketch))),
+    ?assertEqual(1, ddskerl_ets:quantile(Sketch, 0.0)),
+    ?assertEqual(lists:max(All) + 0.5, ddskerl_ets:quantile(Sketch, 1.0)).
+
+%% Merges into a sketch while other processes insert into it must not lose updates
+parallel_merge_ets(_) ->
+    RelativeError = 0.01,
+    Bound = bucket_size(1000000, RelativeError),
+    New = fun() ->
+        ddskerl_ets:new(#{
+            ets_table => ?FUNCTION_NAME, name => make_ref(), error => RelativeError, bound => Bound
+        })
+    end,
+    Target = New(),
+    Procs = erlang:system_info(schedulers_online),
+    PerProc = 2000,
+    run_parallel(2 * Procs, fun
+        (P) when P < Procs ->
+            [ddskerl_ets:insert(Target, 2.5) || _ <- lists:seq(1, PerProc)];
+        (P) ->
+            %% Above the 2.5 of the inserts, however few schedulers are online
+            Source = ddskerl_ets:insert(ddskerl_ets:insert(New(), 10 + P), 1.0e6 + P),
+            [ddskerl_ets:merge(Target, Source) || _ <- lists:seq(1, PerProc)]
+    end),
+    Merged = [10 + P + 1.0e6 + P || P <- lists:seq(Procs, 2 * Procs - 1)],
+    Expected = 2.5 * Procs * PerProc + PerProc * lists:sum(Merged),
+    ?assertEqual(3 * Procs * PerProc, ddskerl_ets:total(Target)),
+    ?assertEqual(Expected, float(ddskerl_ets:sum(Target))),
+    ?assertEqual(2.5, float(ddskerl_ets:quantile(Target, 0.0))),
+    ?assertEqual(1.0e6 + 2 * Procs - 1, float(ddskerl_ets:quantile(Target, 1.0))).
+
+run_parallel(N, Fun) ->
+    Parent = self(),
+    Pids = [
+        spawn_link(fun() ->
+            receive
+                go -> ok
+            after 60000 -> error(timeout)
+            end,
+            Fun(P),
+            Parent ! {done, self()}
+        end)
+     || P <- lists:seq(0, N - 1)
+    ],
+    [Pid ! go || Pid <- Pids],
+    [
+        receive
+            {done, Pid} -> ok
+        after 60000 -> error(timeout)
+        end
+     || Pid <- Pids
+    ],
+    ok.
 
 sum_ets_tuple(_) ->
     RelativeError = 0.02,
